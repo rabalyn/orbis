@@ -186,8 +186,8 @@ Usage: orbis [options]
                           --gpu-overlays is given, so that pictures are the same on every machine
   --no-sun                start with flat, always-lit imagery (key S)
   --no-stars              start with stars, planets and the Moon hidden (key O)
-  --no-spacemouse         do not look for a SpaceMouse (spacenavd or USB)
-  --spacemouse-sensitivity N  scale SpaceMouse speed (default 1)
+  --no-spacemouse         do not look for a SpaceMouse (spacenavd, USB or Bluetooth)
+  --spacemouse-sensitivity N  scale all SpaceMouse speeds for this run (default 1), on top of the view options
   --fps 120|90            frame rate limit (default 120, key F switches)
   --benchmark SECONDS     turn the view in the window, print frame timings and the work time per frame, and exit
   --record DIR            keep every drawn frame of the window as an image in the new folder DIR, with a log
@@ -1888,6 +1888,9 @@ impl Scene {
             }
             Action::Base(id) => self.services.choose_base(id.as_deref()),
             Action::FrameRate(limit) => self.view.frame_rate = limit,
+            Action::SpaceMouseSpeed(index, factor) => {
+                options::set_spacemouse_speed(&mut self.view, index, factor)
+            }
             Action::EnergyMapSignal(signal) => self.view.energy_map_signal = signal,
             Action::EnergyStyle => self.toggle_dialog(energy_style::WINDOW),
         }
@@ -4308,6 +4311,7 @@ impl Scene {
         self.sync_lines();
         self.sync_sky(r);
         let received = self.receive(r);
+        self.nav.set_device_speeds(self.view.spacemouse_speeds());
         let atlas = self.mode == Mode::Atlas;
         let selection = if atlas {
             let (axes, sens) = self.nav.device();
@@ -6418,7 +6422,7 @@ impl ApplicationHandler<UserEvent> for App {
         else {
             return;
         };
-        let u = sm.shared.drain();
+        let u = sm.shared.drain().for_window(gfx.window.has_focus());
         let scene = &mut gfx.scene;
         scene
             .nav
@@ -6548,8 +6552,16 @@ impl ApplicationHandler<UserEvent> for App {
                     nav.size = DVec2::new(size.width as f64, size.height as f64);
                 }
             }
+            WindowEvent::Focused(true) => {
+                // The cap may already be held to one side when the window comes to the front.
+                if let Some(sm) = &self.spacemouse {
+                    nav.set_device(sm.shared.axes(), self.args.spacemouse_sensitivity);
+                    gfx.redraw_wanted = true;
+                }
+            }
             WindowEvent::Focused(false) => {
                 nav.release_all();
+                nav.set_device([0.0; 6], self.args.spacemouse_sensitivity);
                 map.release();
                 gfx.scene.mouse_lost();
             }

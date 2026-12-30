@@ -275,6 +275,12 @@ settings! {
     view: ViewKind = ViewKind::Globe, "view";
     projection: Projection = Projection::EqualEarth, "projection";
     frame_rate: FrameLimit = FrameLimit::Fps120, "frame_rate_limit";
+    /// Factors on the SpaceMouse speeds, one for each movement of the cap.
+    spacemouse_sideways: f64 = 1.0, "spacemouse_speed_sideways";
+    spacemouse_forward: f64 = 1.0, "spacemouse_speed_forward";
+    spacemouse_climb: f64 = 1.0, "spacemouse_speed_climb";
+    spacemouse_twist: f64 = 1.0, "spacemouse_speed_twist";
+    spacemouse_tilt: f64 = 1.0, "spacemouse_speed_tilt";
     /// A language code for names; empty follows the system.
     language: String = String::new(), "language";
     /// What the globe shows, by identifier.
@@ -284,6 +290,21 @@ settings! {
 }
 
 impl Settings {
+    /// The SpaceMouse factors in the order of the device's axes. Whatever the file says, no
+    /// movement stops, reverses or runs away.
+    pub fn spacemouse_speeds(&self) -> crate::spacemouse::Axes {
+        [
+            self.spacemouse_sideways,
+            self.spacemouse_climb,
+            self.spacemouse_forward,
+            self.spacemouse_tilt,
+            self.spacemouse_twist,
+            // Tilting the cap to the side does nothing.
+            1.0,
+        ]
+        .map(|f| f.clamp(0.05, 20.0))
+    }
+
     /// How the energy bars and the day chart look.
     pub fn energy_style(&self) -> Style {
         Style {
@@ -470,6 +491,8 @@ mod tests {
             buildings_colour: BuildingColour::Zones,
             projection: Projection::PlateCarree,
             frame_rate: FrameLimit::Fps90,
+            spacemouse_twist: 1.75,
+            spacemouse_climb: 0.5,
             language: "de".into(),
             body: "mars".into(),
             ..Settings::default()
@@ -494,6 +517,25 @@ mod tests {
         assert_eq!(s.frame_rate, FrameLimit::Fps120);
         assert_eq!(s.language, "");
         assert_eq!(w.len(), 4, "{w:?}");
+    }
+
+    #[test]
+    fn a_useless_spacemouse_speed_is_kept_in_bounds() {
+        for (value, used) in [
+            ("0", 0.05),
+            ("-3", 0.05),
+            ("1e9", 20.0),
+            ("2.5", 2.5),
+            ("\"fast\"", 1.0),
+        ] {
+            let mut w = Vec::new();
+            let s = Settings::parse(&format!("{{\"spacemouse_speed_twist\": {value}}}"), &mut w);
+            assert_eq!(
+                s.spacemouse_speeds(),
+                [1.0, 1.0, 1.0, 1.0, used, 1.0],
+                "{value}"
+            );
+        }
     }
 
     #[test]
