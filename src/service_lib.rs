@@ -330,6 +330,8 @@ pub struct Active {
     pub base: Option<&'static TileSource>,
     pub overlay: Option<&'static TileSource>,
     pub opacity: f32,
+    /// Aerial photos for the whole view, or the worldwide satellite imagery for all of it.
+    pub aerial: bool,
     /// Changes whenever anything above does, so that tiles made earlier can be told apart.
     pub generation: u64,
 }
@@ -339,6 +341,7 @@ const NONE: Active = Active {
     base: None,
     overlay: None,
     opacity: DEFAULT_OPACITY,
+    aerial: true,
     generation: 0,
 };
 
@@ -383,6 +386,11 @@ pub fn select_base(s: Option<&Service>) {
 pub fn select_overlay(s: Option<&Service>) {
     let src = s.map(source_for);
     change(|a| a.overlay = src);
+}
+
+/// Shows the Earth in aerial photos where there are any, or in satellite imagery throughout.
+pub fn select_aerial(on: bool) {
+    change(|a| a.aerial = on);
 }
 
 /// Marks every tile made so far as out of date, as when the body in view has changed.

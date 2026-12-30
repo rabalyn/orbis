@@ -1136,6 +1136,10 @@ impl Renderer {
         self.tiles.contains_key(&k)
     }
 
+    pub fn tile_keys(&self) -> impl Iterator<Item = TileKey> + '_ {
+        self.tiles.keys().copied()
+    }
+
     pub fn tile_count(&self) -> usize {
         self.tiles.len()
     }
@@ -1171,12 +1175,14 @@ impl Renderer {
                     .hypot(f64::from(v.pos[2]))
             })
             .fold(0.0, f64::max);
+        // New imagery for a tile that is already there leaves its roads and boundaries in place.
+        let overlay = self.tiles.remove(&data.key).and_then(|t| t.overlay);
         self.tiles.insert(
             data.key,
             GpuTile {
                 vertices,
                 bind_group,
-                overlay: None,
+                overlay,
                 uv_rect,
                 credit: data.credit,
                 heights: data.heights.as_slice().into(),

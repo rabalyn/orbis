@@ -551,6 +551,7 @@ impl Shared {
         for cy in 0..n {
             for cx in 0..n {
                 let cell = TileKey::new(z, (k.x << (z - k.z)) + cx, (k.y << (z - k.z)) + cy);
+                let mut top: Option<image::RgbaImage> = None;
                 for (source, source_key) in sources::imagery_for(cell) {
                     if source.blank_means_missing() && self.fetcher.empty_above(source, source_key)
                     {
@@ -585,7 +586,12 @@ impl Shared {
                                 }
                                 !blank
                             });
-                            let img = img.map(Arc::new);
+                            let img = img.map(|mut i| {
+                                if source.blank_means_missing() {
+                                    blend::clear_empty(&mut i);
+                                }
+                                Arc::new(i)
+                            });
                             decoded.insert((source.id, source_key), img.clone());
                             img
                         }
@@ -595,12 +601,21 @@ impl Shared {
                     if source.blank_means_missing() && is_blank(part.as_raw()) {
                         continue;
                     }
-                    let part = image::imageops::resize(
+                    let mut part = image::imageops::resize(
                         &part,
                         ROOF_CELL,
                         ROOF_CELL,
                         image::imageops::FilterType::Triangle,
                     );
+                    if let Some(top) = top.take() {
+                        part = image::imageops::resize(
+                            &blend::under(&top, (0.0, 0.0, 1.0), &part, (0.0, 0.0, 1.0)),
+                            ROOF_CELL,
+                            ROOF_CELL,
+                            image::imageops::FilterType::Triangle,
+                        );
+                    }
+                    let holes = blend::has_holes(&part);
                     image::imageops::replace(
                         &mut picture,
                         &part,
@@ -608,7 +623,11 @@ impl Shared {
                         (cy * ROOF_CELL) as i64,
                     );
                     any = true;
-                    break;
+                    if !holes {
+                        break;
+                    }
+                    // The next source fills what this one has no data for.
+                    top = Some(part);
                 }
             }
         }
@@ -689,11 +708,12 @@ impl Shared {
         };
         // Best imagery first. While a better source is unavailable for a moment the tile
         // waits, with a coarser one staying on screen, so nothing gets stuck on poor imagery.
-        // On the other bodies a finer layer may have gaps: what it has waits for the next
-        // layer to be laid under it.
+        // A finer layer may have gaps, as a state's photos beyond its border: what it has waits
+        // for the next layer to be laid under it.
         let candidates = sources::imagery_for(k);
         let last = candidates.len().saturating_sub(1);
         let mut holed: Option<(image::RgbaImage, (f64, f64, f64))> = None;
+        let mut credit = "";
         for (i, (source, source_key)) in candidates.into_iter().enumerate() {
             if source.blank_means_missing() && self.fetcher.empty_above(source, source_key) {
                 continue;
@@ -725,7 +745,7 @@ impl Shared {
                 }
                 return Outcome::Retry(k, None);
             };
-            let img = img.to_rgba8();
+            let mut img = img.to_rgba8();
             if user {
                 if let Err(why) = service_lib::check_size(source, img.width(), img.height()) {
                     self.fetcher.discard(source, source_key);
@@ -738,6 +758,9 @@ impl Shared {
                 self.fetcher.mark_missing(source, source_key);
                 continue;
             }
+            if source.blank_means_missing() {
+                blend::clear_empty(&mut img);
+            }
             let (img, uv_rect) = keep_tile_part(img, k.rect_in(source_key));
             if source.blank_means_missing() && is_blank(img.as_raw()) {
                 continue; // Others may still have this part, so the image stays known.
@@ -748,14 +771,15 @@ impl Shared {
                 }
                 None => (img, uv_rect),
             };
-            if i < last && !crate::body::current().surface_data && blend::has_holes(&img) {
+            credit = both_credits(credit, source.credit);
+            if i < last && blend::has_holes(&img) {
                 holed = Some((img, uv_rect));
                 continue;
             }
-            return self.ready(k, &active, &dem, dem_rect, img, uv_rect, source.credit);
+            return self.ready(k, &active, &dem, dem_rect, img, uv_rect, credit);
         }
         match holed {
-            Some((img, uv_rect)) => self.ready(k, &active, &dem, dem_rect, img, uv_rect, ""),
+            Some((img, uv_rect)) => self.ready(k, &active, &dem, dem_rect, img, uv_rect, credit),
             None => Outcome::Missing(k),
         }
     }
@@ -838,16 +862,17 @@ impl Shared {
         service_lib::note_good(over);
         let (picture, over_rect) = keep_tile_part(picture, k.rect_in(key));
         let mixed = blend::composite(&base, base_rect, &picture, over_rect, active.opacity);
-        let credit = if credit.is_empty() {
-            over.credit
-        } else {
-            service_lib::intern(format!(
-                "{credit}{}{}",
-                service_lib::CREDIT_SEP,
-                over.credit
-            ))
-        };
+        let credit = both_credits(credit, over.credit);
         Ok((mixed, (0.0, 0.0, 1.0), credit))
+    }
+}
+
+/// The credits of two pictures shown in one tile.
+fn both_credits(a: &'static str, b: &'static str) -> &'static str {
+    match (a.is_empty(), b.is_empty()) {
+        (true, _) => b,
+        (_, true) => a,
+        _ => service_lib::intern(format!("{a}{}{b}", service_lib::CREDIT_SEP)),
     }
 }
 
@@ -1406,6 +1431,48 @@ mod tests {
         assert_eq!(tile.vertices[0].uv, [rect.0 as f32, rect.1 as f32]);
         assert!(cache.is_known_missing(&at.cache_name(k)));
         assert_eq!(cache.get(&at.cache_name(k)), None, "no need to keep it");
+    }
+
+    #[test]
+    fn a_half_empty_answer_is_filled_from_the_next_source() {
+        let (cache, k, base) = detail_setup("half");
+        let at = sources::by_id("basemap-at").unwrap();
+        let photo = image::RgbImage::from_fn(256, 256, |x, _| {
+            image::Rgb(if x < 128 {
+                [200, (x % 40) as u8, 40]
+            } else {
+                [255, 255, 255]
+            })
+        });
+        let mut bytes = Vec::new();
+        photo
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        cache.put(&at.cache_name(k), &bytes).unwrap();
+        cache
+            .put(
+                &sources::EOX.cache_name(base),
+                &tile_bytes(|_, _| [10, 90, 20]),
+            )
+            .unwrap();
+        let Outcome::Ready(tile) = load_with(&cache, k) else {
+            panic!("no tile")
+        };
+        let (w, h, px) = &tile.mips[0];
+        let at_x = |x: u32| {
+            let i = ((h / 2 * w + x) * 4) as usize;
+            [px[i], px[i + 1], px[i + 2], px[i + 3]]
+        };
+        assert_eq!(at_x(w / 4)[0], 200, "the photo where it has data");
+        assert_eq!(at_x(w * 3 / 4), [10, 90, 20, 255], "the base elsewhere");
+        assert!(px
+            .chunks_exact(4)
+            .all(|p| p[3] == 255 && p[..3] != [255; 3]));
+        assert_eq!(tile.credit, "Grundkarte: basemap.at");
+        assert!(!cache.is_known_missing(&at.cache_name(k)));
     }
 
     #[test]
