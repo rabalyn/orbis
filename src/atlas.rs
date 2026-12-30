@@ -25,7 +25,7 @@ const SQRT2: f64 = std::f64::consts::SQRT_2;
 /// Web Mercator ends here, and so does the imagery.
 pub const MERCATOR_LIMIT: f64 = 1.484_422_229_745_332_4;
 /// Pixels per texel above which a tile is split.
-const REFINE_ABOVE: f64 = 1.25;
+const REFINE_ABOVE: f64 = 1.0;
 /// Most tiles a view may select, drawn and wanted together.
 const MAX_TILES: usize = 700;
 /// Room left around the whole map when it is fitted to the window.

@@ -109,8 +109,8 @@ once its bar and the figures for noon are there.
   part of the view has nothing loaded yet, such as country that tilting up brings in at the horizon, that part
   stays open for the moment it takes to load, and the detail elsewhere stays.
 - Where the terrain service has no tile at a zoom level, the nearest coarser terrain tile is used.
-- Imagery is Sentinel-2 at 10 m per pixel worldwide, with sharper aerial photos near the ground where national
-  services offer them (see [CACHING.md](CACHING.md)).
+- Imagery is Sentinel-2 at 10 m per pixel worldwide. Below about 20 km above the ground the whole view, out to the
+  horizon, shows sharper aerial photos where national services offer them (see [CACHING.md](CACHING.md)).
 - A simple atmosphere glow, and plain colour where no imagery exists (the poles).
 - Data credits are always visible, along with the view point's coordinates and the camera altitude.
 - The display says whether tiles are still loading or waiting to retry, or all have loaded. It also shows how much

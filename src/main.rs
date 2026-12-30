@@ -919,6 +919,9 @@ struct Scene {
     /// When a failed tile may be tried again, and how many times it has failed.
     retries: HashMap<TileKey, (Instant, u32)>,
     missing: HashSet<TileKey>,
+    /// Loaded tiles still in the kind of imagery shown before. They are drawn until they have
+    /// been made again.
+    outdated: HashSet<TileKey>,
     draw: Vec<TileKey>,
     /// Terrain samples from the tiles currently drawn, for altitude-aware map clicks.
     measurement_heights: Vec<(TileKey, Vec<f32>)>,
@@ -1755,6 +1758,7 @@ impl Scene {
             fetcher,
             last_retry_tick: Instant::now(),
             retries: HashMap::new(),
+            outdated: HashSet::default(),
             missing: Default::default(),
             draw: Vec::new(),
             measurement_heights: Vec::new(),
@@ -3036,6 +3040,7 @@ impl Scene {
             // Another map service: the tiles drawn from the old choice are made again.
             self.services_seen = generation;
             r.clear_tiles();
+            self.outdated.clear();
             self.missing.clear();
             self.retries.clear();
             changed = true;
@@ -3056,6 +3061,7 @@ impl Scene {
                 }
                 Some(Outcome::Ready(data)) => {
                     r.insert_tile(&data);
+                    self.outdated.remove(&data.key);
                     self.retries.remove(&data.key);
                     changed = true;
                 }
@@ -4307,6 +4313,23 @@ impl Scene {
         self.imports_changed();
     }
 
+    /// Shows the whole view in aerial photos or in satellite imagery, by the camera's height.
+    /// What is loaded stays on screen until it has been made again.
+    fn choose_imagery(&mut self, r: &Renderer, height: f64) {
+        let before = service_lib::active();
+        let aerial = sources::aerial_at(height, before.aerial);
+        if aerial == before.aerial || !body::current().surface_data {
+            return;
+        }
+        service_lib::select_aerial(aerial);
+        // Any other change that is not dealt with yet still clears everything.
+        if self.services_seen == before.generation {
+            self.services_seen = service_lib::active().generation;
+            self.outdated
+                .extend(r.tile_keys().filter(|k| sources::has_aerial(*k)));
+        }
+    }
+
     fn update(&mut self, r: &mut Renderer, dt: f64, aspect_height: (f64, f64)) -> bool {
         self.sync_lines();
         self.sync_sky(r);
@@ -4321,6 +4344,10 @@ impl Scene {
                 self.map.resize(size);
             }
             self.map.tick(dt);
+            // The height from which the globe would show the ground at this scale.
+            let height = self.map.view.metres_per_pixel() * aspect_height.1
+                / (2.0 * (camera::FOV_Y / 2.0).tan());
+            self.choose_imagery(r, height);
             atlas::select(&self.map.view, &|k| r.has_tile(k), sources::max_tile_z)
         } else {
             {
@@ -4336,6 +4363,11 @@ impl Scene {
                     };
                 self.nav.tick_over(dt, &ground, &floor);
             }
+            // A flight loads the imagery of the view it lands on.
+            let height = self.nav.flight_goal().map_or(self.nav.altitude, |goal| {
+                geo::ecef_to_geodetic(goal.basis().pos).2 - goal.target_h
+            });
+            self.choose_imagery(r, height);
             let mut view;
             let mut selection;
             // The surface that was drawn a frame ago is only a guess for this one: the view may
@@ -4375,9 +4407,16 @@ impl Scene {
         };
         let flying = self.nav.flight_goal().is_some() && !atlas;
         let now = Instant::now();
+        let outdated: Vec<TileKey> = selection
+            .draw
+            .iter()
+            .filter(|k| !flying && self.outdated.contains(k))
+            .copied()
+            .collect();
         let wanted: Vec<TileKey> = selection
             .wanted
             .into_iter()
+            .chain(outdated)
             .filter(|k| !self.missing.contains(k))
             .collect();
         // Tiles waiting out a retry delay still count as outstanding, but are not requested yet.

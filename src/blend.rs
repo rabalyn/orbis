@@ -56,6 +56,125 @@ pub fn has_holes(img: &RgbaImage) -> bool {
     img.as_raw().chunks_exact(4).any(|p| p[3] < 255)
 }
 
+/// The side of the squares a picture is searched in for empty areas, as JPEG stores them.
+const BLOCK: usize = 8;
+/// An empty area has at least this many squares in one piece, so that a white roof is not one.
+const MIN_EMPTY: usize = 12;
+/// Fewer are enough at the picture's edge, where the area goes on in the next picture.
+const MIN_EMPTY_AT_EDGE: usize = 4;
+/// How far from pure white or black an empty area may be.
+const SLACK: u8 = 6;
+/// How many pixels beyond the empty squares its blurred edge is followed, and how many more are
+/// taken away for good measure.
+const EDGE: u8 = 12;
+const MARGIN: u8 = 2;
+
+/// Makes the areas transparent that a service left white or black because it has no data there,
+/// as beyond the border of its state. Returns whether there were any.
+pub fn clear_empty(img: &mut RgbaImage) -> bool {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let (bw, bh) = (w / BLOCK, h / BLOCK);
+    let mut clear = vec![false; w * h];
+    for white in [true, false] {
+        let px = img.as_raw();
+        let is = |x: usize, y: usize, slack: u8| {
+            let i = (y * w + x) * 4;
+            px[i..i + 3].iter().all(|c| {
+                if white {
+                    *c >= 255 - slack
+                } else {
+                    *c <= slack
+                }
+            })
+        };
+        let mut empty: Vec<bool> = (0..bw * bh)
+            .map(|b| {
+                let (x, y) = (b % bw * BLOCK, b / bw * BLOCK);
+                (0..BLOCK * BLOCK).all(|i| is(x + i % BLOCK, y + i / BLOCK, SLACK))
+            })
+            .collect();
+        // Distance from the empty area, of the pixels that belong to it.
+        let mut reached = vec![u8::MAX; w * h];
+        let mut queue = std::collections::VecDeque::new();
+        for first in 0..empty.len() {
+            if !std::mem::take(&mut empty[first]) {
+                continue;
+            }
+            let mut piece = vec![first];
+            let mut i = 0;
+            while i < piece.len() {
+                let (x, y) = (piece[i] % bw, piece[i] / bw);
+                i += 1;
+                for ny in y.saturating_sub(1)..(y + 2).min(bh) {
+                    for nx in x.saturating_sub(1)..(x + 2).min(bw) {
+                        if std::mem::take(&mut empty[ny * bw + nx]) {
+                            piece.push(ny * bw + nx);
+                        }
+                    }
+                }
+            }
+            let at_edge = piece.iter().any(|b| {
+                let (x, y) = (b % bw, b / bw);
+                x == 0 || y == 0 || x + 1 == bw || y + 1 == bh
+            });
+            let least = if at_edge {
+                MIN_EMPTY_AT_EDGE
+            } else {
+                MIN_EMPTY
+            };
+            if piece.len() < least {
+                continue;
+            }
+            for b in piece {
+                for i in 0..BLOCK * BLOCK {
+                    let at = (b / bw * BLOCK + i / BLOCK) * w + b % bw * BLOCK + i % BLOCK;
+                    reached[at] = 0;
+                    queue.push_back(at);
+                }
+            }
+        }
+        // First along what is still nearly white or black, then a little into the picture.
+        let mut edge = Vec::new();
+        for (limit, any) in [(EDGE, false), (MARGIN, true)] {
+            if any {
+                for at in edge.drain(..) {
+                    reached[at] = 0;
+                    queue.push_back(at);
+                }
+            }
+            while let Some(at) = queue.pop_front() {
+                clear[at] = true;
+                if !any {
+                    edge.push(at);
+                }
+                let d = reached[at] + 1;
+                if d > limit {
+                    continue;
+                }
+                let (x, y) = (at % w, at / w);
+                let near = [
+                    (x > 0).then(|| at - 1),
+                    (x + 1 < w).then(|| at + 1),
+                    (y > 0).then(|| at - w),
+                    (y + 1 < h).then(|| at + w),
+                ];
+                for n in near.into_iter().flatten() {
+                    if reached[n] == u8::MAX && (any || is(n % w, n / w, 30)) {
+                        reached[n] = d;
+                        queue.push_back(n);
+                    }
+                }
+            }
+        }
+    }
+    let mut found = false;
+    for (p, _) in img.pixels_mut().zip(&clear).filter(|(_, c)| **c) {
+        p.0 = [0; 4];
+        found = true;
+    }
+    found
+}
+
 /// `base` laid under `top` where `top` is transparent, for a finer layer with gaps over a
 /// coarser one. Unlike [`composite`] the result keeps what transparency both leave, so that a
 /// third layer can fill it in turn.
@@ -110,6 +229,60 @@ mod tests {
         // Two layers with holes leave a hole where neither has a picture.
         let empty = flat(256, [0, 0, 0, 0]);
         assert!(has_holes(&under(&top, WHOLE, &empty, WHOLE)));
+    }
+
+    /// A picture with some pattern, white (or `fill`) where `empty` says so.
+    fn photo(fill: u8, empty: impl Fn(u32, u32) -> bool) -> RgbaImage {
+        RgbaImage::from_fn(256, 256, |x, y| {
+            image::Rgba(if empty(x, y) {
+                [fill, fill, fill, 255]
+            } else {
+                [60 + (x % 50) as u8, 80 + (y % 40) as u8, 70, 255]
+            })
+        })
+    }
+
+    #[test]
+    fn the_empty_side_of_a_border_is_cleared() {
+        for fill in [255, 250, 0, 5] {
+            // A slanted border.
+            let empty = |x: u32, y: u32| x + y / 2 > 200;
+            let mut img = photo(fill, empty);
+            assert!(clear_empty(&mut img), "{fill}");
+            for (x, y, p) in img.enumerate_pixels() {
+                if empty(x, y) {
+                    assert_eq!(p.0[3], 0, "left {fill} at {x}, {y}");
+                } else if x + y / 2 < 190 {
+                    assert_eq!(p.0[3], 255, "took the picture away at {x}, {y}");
+                }
+            }
+        }
+        // A corner of what lies mostly in the next picture, as the NRW service sends it.
+        let mut corner = photo(250, |x, y| x >= 224 && y >= 232);
+        assert!(clear_empty(&mut corner));
+        assert_eq!(corner.get_pixel(255, 255).0[3], 0);
+        assert_eq!(corner.get_pixel(100, 100).0[3], 255);
+        let mut all = flat(256, [255, 255, 255, 255]);
+        assert!(clear_empty(&mut all) && all.pixels().all(|p| p.0[3] == 0));
+    }
+
+    #[test]
+    fn white_things_in_a_picture_stay() {
+        // A white hall of 24 by 30 pixels, and bright, uneven snow over half the picture.
+        let mut hall = photo(255, |x, y| (40..64).contains(&x) && (40..70).contains(&y));
+        let before = hall.clone();
+        assert!(!clear_empty(&mut hall) && hall == before);
+        let mut snow = RgbaImage::from_fn(256, 256, |x, y| {
+            let v = if x < 128 {
+                238 + ((x * 7 + y * 13) % 18) as u8
+            } else {
+                90
+            };
+            image::Rgba([v, v, v, 255])
+        });
+        assert!(!clear_empty(&mut snow));
+        let mut tiny = flat(4, [255, 255, 255, 255]);
+        assert!(!clear_empty(&mut tiny), "smaller than a square");
     }
 
     fn flat(n: u32, c: [u8; 4]) -> RgbaImage {

@@ -113,6 +113,10 @@ the other way round.
 
 ## Imagery by level of detail
 
+A view has one kind of imagery, chosen by the camera's height above the ground: aerial photos below 20 km, out to
+the horizon, and Sentinel-2 above 25 km. In between it stays as it was. On the flat map the height is the one from
+which the globe would show the same scale. When the kind changes, the old tiles stay until the new ones are there.
+
 Candidates for a tile are tried best first, within each source's approximate coverage box.
 A 404 or a blank image falls through to the next. Once a coarse image of an area has turned
 out empty, the service is not asked for anything finer inside it. The global base covers
@@ -120,17 +124,17 @@ everything else, magnified beyond its resolution.
 
 | Source | Area | From zoom | To zoom | Licence or terms | Credit |
 |---|---|---|---|---|---|
-| Berlin TrueDOP | Berlin | 13 | 19 | DL-DE Zero 2.0 | Geoportal Berlin |
-| NRW DOP | North Rhine-Westphalia | 13 | 19 | GovData terms | Geobasis NRW |
-| LGLN DOP20 | Lower Saxony | 13 | 19 | CC BY 4.0 | LGLN (2026) CC BY 4.0 |
-| Bavaria DOP40 | Bavaria | 13 | 18 | CC BY 4.0 | Bayerische Vermessungsverwaltung |
-| basemap.at | Austria | 13 | 19 | CC BY 4.0 | Grundkarte: basemap.at |
-| swisstopo SWISSIMAGE | Switzerland | 13 | 19 | Free under fair use | © swisstopo |
-| IGN BD ORTHO | France | 13 | 19 | Etalab Open Licence by default | © IGN |
-| PDOK Luchtfoto | Netherlands | 13 | 19 | No constraints stated | PDOK Luchtfoto |
-| PNOA | Spain | 13 | 19 | CC BY 4.0 | PNOA CC BY 4.0 scne.es |
-| USGS Imagery | USA | 13 | 16 | US public domain | USGS The National Map |
-| VersaTiles | Rest of Germany, about 15 more European countries | 13 | 18 | Open licences per country | VersaTiles sources https://versatiles.org/sources/ |
+| Berlin TrueDOP | Berlin | 8 | 19 | DL-DE Zero 2.0 | Geoportal Berlin |
+| NRW DOP | North Rhine-Westphalia | 8 | 19 | GovData terms | Geobasis NRW |
+| LGLN DOP20 | Lower Saxony | 8 | 19 | CC BY 4.0 | LGLN (2026) CC BY 4.0 |
+| Bavaria DOP40 | Bavaria | 8 | 18 | CC BY 4.0 | Bayerische Vermessungsverwaltung |
+| basemap.at | Austria | 8 | 19 | CC BY 4.0 | Grundkarte: basemap.at |
+| swisstopo SWISSIMAGE | Switzerland | 8 | 19 | Free under fair use | © swisstopo |
+| IGN BD ORTHO | France | 8 | 19 | Etalab Open Licence by default | © IGN |
+| PDOK Luchtfoto | Netherlands | 8 | 19 | No constraints stated | PDOK Luchtfoto |
+| PNOA | Spain | 8 | 19 | CC BY 4.0 | PNOA CC BY 4.0 scne.es |
+| USGS Imagery | USA | 8 | 16 | US public domain | USGS The National Map |
+| VersaTiles | Rest of Germany, about 15 more European countries | 8 | 18 | Open licences per country | VersaTiles sources https://versatiles.org/sources/ |
 | EOxCloudless (base) | World | 0 | 14 | CC BY-NC-SA 4.0 | See PROVENANCE.md |
 
 Waiting for a slow service holds up only its own tiles. A worker never queues for a server
@@ -165,6 +169,9 @@ else in view, and they are cached like any other tile, so a second visit costs n
   elsewhere. Asking for 512-pixel images makes one request serve four tiles.
 - LGLN asks for the year of retrieval in its credit. The year is fixed in the source list and
   needs updating with each release, and older cached tiles show the newer year.
-- Images change at national borders and between zoom 12 and 13, and differ in date and colour.
-- A tile crossing a coverage edge can show white or black where the service has no data.
+- Images change at state and national borders, and differ in date and colour. Where no aerial photos exist, such as
+  Italy, Poland and the sea, a low view still shows Sentinel-2 beside them.
+- Where a service leaves part of a picture white or black for lack of data, the next source fills it. Such an area is
+  recognised by being flat and large, so a large, evenly overexposed snowfield could be filled the same way.
+- Coarse aerial pictures show the patchwork of flights they were made from, and cost the services more far-away tiles.
 - basemap.at prints the capture year as a watermark at zooms 17 and above.

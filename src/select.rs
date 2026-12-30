@@ -12,7 +12,7 @@ use std::rc::Rc;
 /// Highest mountains plus a margin, so tilted views do not lose peaks at the edges.
 const TERRAIN_MARGIN: f64 = 9_000.0;
 /// Pixels per texel above which a tile is split.
-const REFINE_ABOVE: f64 = 1.25;
+const REFINE_ABOVE: f64 = 1.0;
 pub const TILE_TEXELS: f64 = 256.0;
 /// The most zoom levels a loaded tile may give up when it stands in for children that cannot
 /// all be drawn yet. Beyond this the finer tiles stay and the missing part is left open until
@@ -469,7 +469,7 @@ mod tests {
     fn tile_count_stays_practical() {
         for (d, t) in [(2.2e7, 0.0), (1e6, 0.8), (20_000.0, 1.45), (2_000.0, 1.48)] {
             let n = settle(&view(d, t)).draw.len();
-            assert!(n < 400, "{n} tiles at d={d} tilt={t}");
+            assert!(n < 500, "{n} tiles at d={d} tilt={t}");
         }
     }
 

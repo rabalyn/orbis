@@ -6,10 +6,14 @@ use crate::geo::{Grid, TileKey};
 const MERCATOR_EDGE: f64 = 20_037_508.342_789_244;
 /// Tiles this far beyond the base imagery still improve terrain and map lines.
 const BASE_TILE_MAX_Z: u8 = 16;
-/// National imagery starts here, two levels before the base imagery reaches its real resolution,
-/// so that the change from Sentinel-2 to aerial photos, which differ in colour, lies far out in a
-/// tilted view rather than across the middle of it. All detail services serve these levels.
-const DETAIL_MIN_Z: u8 = 13;
+/// National imagery starts here: coarse enough to reach the horizon of the views it is used in,
+/// so that aerial photos and Sentinel-2, which differ in colour, do not share a view where there
+/// are photos. All detail services serve these levels.
+const DETAIL_MIN_Z: u8 = 8;
+/// Below this height above the ground the whole view shows aerial photos, and satellite imagery
+/// above. A little more is needed to change back, so that it does not flicker at the limit.
+const AERIAL_BELOW: f64 = 20_000.0;
+const SATELLITE_ABOVE: f64 = 25_000.0;
 pub const ABSOLUTE_MAX_Z: u8 = 19;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -654,6 +658,23 @@ pub fn by_id(id: &str) -> Option<&'static TileSource> {
     all().find(|s| s.id == id)
 }
 
+/// Whether a view from this height, in metres above the ground, shows aerial photos.
+pub fn aerial_at(height: f64, aerial_now: bool) -> bool {
+    height
+        < if aerial_now {
+            SATELLITE_ABOVE
+        } else {
+            AERIAL_BELOW
+        }
+}
+
+/// Whether a tile looks different in aerial photos and in satellite imagery.
+pub fn has_aerial(k: TileKey) -> bool {
+    crate::body::current().surface_data
+        && serving(k).is_none()
+        && DETAIL.iter().any(|s| k.z >= s.min_z && s.covers(k))
+}
+
 /// Which imagery could serve a tile, best first, with the source tile to ask for. A tile
 /// beyond a source's detail takes a part of a coarser image.
 pub fn imagery_for(k: TileKey) -> Vec<(&'static TileSource, TileKey)> {
@@ -674,9 +695,10 @@ pub fn imagery_for(k: TileKey) -> Vec<(&'static TileSource, TileKey)> {
     if let Some(base) = serving(k) {
         return vec![(base, base.source_key(k))];
     }
+    let aerial = crate::service_lib::active().aerial;
     let mut out: Vec<_> = DETAIL
         .iter()
-        .filter(|s| k.z >= s.min_z && s.covers(k))
+        .filter(|s| aerial && k.z >= s.min_z && s.covers(k))
         .map(|s| (s, s.source_key(k)))
         .collect();
     out.push((&EOX, EOX.source_key(k)));
@@ -728,13 +750,29 @@ mod tests {
     }
 
     #[test]
-    fn far_views_use_only_the_base() {
-        assert_eq!(ids(key_at(47.27, 11.4, 10)), ["eox"]);
-        assert_eq!(ids(key_at(47.27, 11.4, 12)), ["eox"]);
-        assert_eq!(
-            ids(key_at(47.27, 11.4, 13)),
-            ["basemap-at", "versatiles", "eox"]
-        );
+    fn a_view_has_one_kind_of_imagery_near_and_far() {
+        // Tiles of every distance in one view: aerial photos in all of them, or in none.
+        for z in 8..=16 {
+            assert_eq!(ids(key_at(47.27, 11.4, z)).last(), Some(&"eox"));
+            assert!(ids(key_at(47.27, 11.4, z)).contains(&"basemap-at"), "{z}");
+            assert!(has_aerial(key_at(47.27, 11.4, z)));
+            assert!(!has_aerial(key_at(35.68, 139.76, z)), "Tokyo has none");
+        }
+        assert_eq!(ids(key_at(47.27, 11.4, 7)), ["eox"]);
+        crate::service_lib::select_aerial(false);
+        for z in 0..=16 {
+            assert_eq!(ids(key_at(47.27, 11.4, z)), ["eox"], "{z}");
+        }
+        crate::service_lib::select_aerial(true);
+    }
+
+    #[test]
+    fn the_cameras_height_chooses_the_imagery_without_flickering() {
+        assert!(aerial_at(2.0, false) && aerial_at(19_999.0, false));
+        assert!(!aerial_at(20_000.0, false) && !aerial_at(1e7, true));
+        // Between the limits it stays as it is.
+        assert!(aerial_at(22_000.0, true) && !aerial_at(22_000.0, false));
+        assert!(!aerial_at(25_000.0, true));
     }
 
     #[test]
