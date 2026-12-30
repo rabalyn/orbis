@@ -59,7 +59,7 @@ cargo run --release -- --lat 46.5 --lon 11.8 --distance 25000 --tilt 70 --screen
 | Solar and lunar eclipses, computed in the program, and earthquake, eruption, tsunami and fireball feeds | E; `--eclipse 2024-04-08` |
 | Map services (WMS, WMTS or XYZ) as imagery or overlay | G; `--add-service ADDRESS`, `--list-services` |
 | The Moon, Mars, Mercury, Ceres and Vesta | `--body moon` |
-| 3Dconnexion SpaceMouse, not yet tried on a real device | Used when found; see [FEATURES.md](docs/FEATURES.md#spacemouse) for permissions |
+| 3Dconnexion SpaceMouse | Used when found; see [FEATURES.md](docs/FEATURES.md#spacemouse) for permissions |
 
 Names appear in your locale's language; `--lang de` picks another one. Dense city views used about 2 GB of graphics memory at 1280x800, and larger windows load more.
 

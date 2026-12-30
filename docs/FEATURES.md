@@ -33,7 +33,7 @@ The view is defined by a view point on the ground, a distance, a heading and a t
 | Ctrl-Up, Ctrl-Down | One level closer or farther |
 | Ctrl-0 | Whole Earth, or the whole map on the map |
 | Ctrl-Alt-N | Straighten up, one step per press: north up, straight down, whole body, equator centred |
-| SpaceMouse | Push or pull: climb or sink; slide: move across the ground; twist: turn; tilt: tilt, and on through the horizon; button 1: whole body (Ctrl-0); button 2: straighten up (Ctrl-Alt-N). On the map: slide pans, push or pull zooms |
+| SpaceMouse | Pull up or push down: climb or sink, straight up and down; slide: move across the ground; twist: turn the same way; tilt: away looks down, towards you looks up, on through the horizon; button 1: whole body (Ctrl-0); button 2: straighten up (Ctrl-Alt-N). On the map: slide pans, push or pull zooms |
 | Escape | Stop a flight or a gliding movement; or, while the time window, the information box, the view options or the help window is open, close it |
 | R | Show or hide all map lines: streets, trails, trains and boundaries (if any is shown they all go, otherwise they all come back) |
 | L | Show or hide all names: place names and other names (the same way) |
@@ -898,7 +898,7 @@ The second icon at the bottom right, between the clock and the question mark, an
 - Order of precedence: defaults, then saved settings, then the command line. A flag applies to that run only and is not written back. Only what the user changes in the window is written, one field at a time, through a temporary file and a rename.
 - A value that is missing, of the wrong kind or unknown is the default for that field, with a warning on standard error, and other keys are kept when the file is written. A file that is not JSON is moved to `settings.json.bad`.
 - A `--screenshot` ignores saved settings and saves none, so that pictures are reproducible, unless `--config-dir` is given.
-- Saved: the map layers, 3D buildings and their colours, sunlight, cast shadows, stars and planets, event markers, information on click, the energy bars and their sources, globe or flat map, projection, frame rate limit, the body, the library service used as the base imagery, and a language code for names (empty follows the system; set in the file only). Not saved: the camera, the clock and which windows are open; each start opens on the [start view](#start-view).
+- Saved: the map layers, 3D buildings and their colours, sunlight, cast shadows, stars and planets, event markers, information on click, the energy bars and their sources, globe or flat map, projection, frame rate limit, SpaceMouse speeds, the body, the library service used as the base imagery, and a language code for names (empty follows the system; set in the file only). Not saved: the camera, the clock and which windows are open; each start opens on the [start view](#start-view).
 
 ### Limitations
 - Only services in the user's library are listed as imagery; the directory is reached through the services list (G). Overlays and opacity are not in the window.
@@ -906,16 +906,17 @@ The second icon at the bottom right, between the clock and the question mark, an
 
 ## SpaceMouse
 
-- A background thread looks for a 3Dconnexion SpaceMouse. It first tries the `spacenavd` socket at /var/run/spnav.sock, and if that is absent, the HID devices /dev/hidraw* whose vendor and product are 3Dconnexion's (vendor 0x256f, or 0x046d with a 3Dconnexion product number). It never affects start-up, and shows nothing when there is no device or no permission to read it.
+- A background thread looks for a 3Dconnexion SpaceMouse. It first tries the `spacenavd` socket at /var/run/spnav.sock, and if that is absent, the HID devices /dev/hidraw* whose vendor and product are 3Dconnexion's (vendor 0x256f on USB or Bluetooth, or 0x046d with a 3Dconnexion product number). It never affects start-up, and shows nothing when there is no device or no permission to read it.
 - With no device, the only activity is a look every 5 seconds. A device that goes away stops the view at once, and one that comes back is found again within 5 seconds. A brief notice says "SpaceMouse connected" with the source.
+- Only the window in front follows the device, since `spacenavd` sends every movement to all programs.
 - The window is woken only when the device's reading changes. While the cap is held away from its centre, frames are drawn continuously.
 - Readings inside a small dead zone (6% of full deflection) count as zero, and the rest follow a curve that is finer than linear for small pushes and reaches full speed at full deflection.
-- Push or pull the cap to climb or sink, in proportion to the height above ground. Sliding moves across the ground, faster the higher the view. Twisting turns the view and tilting tilts it, up to the limits and, past the horizon, into the sky. All speeds are per second, so they do not depend on the frame rate. The view stays at least 2 m above the ground.
+- Pull the cap up to climb and push it down to sink, in proportion to the height above ground. The camera goes straight up or down over the same place, also in a tilted view. Sliding moves across the ground, faster the higher the view. Twisting turns you on the spot: the camera keeps its place, also over mountains, and the view swings around it. Tilting tilts the view about the point looked at, up to the limits and, past the horizon, into the sky. All speeds are per second, so they do not depend on the frame rate. The view stays at least 2 m above the ground.
 - Moving the device ends a flight. Button 1 shows the whole body, and button 2 straightens up (on the globe only). On the flat map only slide (pan) and push or pull (zoom) are used.
-- `--no-spacemouse` does not look for a device, and `--spacemouse-sensitivity N` scales all speeds (default 1).
+- Under "SpaceMouse speed" the view options have one slider for each movement: sideways, forward and back, up and down, twist, and tilt. Each scales its speed from 0.25 to 5 times, at once and saved. On the flat map, sideways, forward and back scale panning, and up and down zooming. `--spacemouse-sensitivity N` scales all of them on top, for one run (default 1), and `--no-spacemouse` does not look for a device.
 
 ### Limitations
-- It has never been tried on a real device. The socket protocol and the HID reports come from public descriptions and are checked with byte fixtures and a fake socket. The axis signs and the HID report layout of the various models are assumptions; if a direction is wrong, it is a sign in `src/spacemouse_nav.rs` or `hid_to_frame` in `src/spacemouse.rs`.
+- Checked with one device, a SpaceMouse Wireless Bluetooth Edition (256f:c63a) through `spacenavd` 1.4: the axes and their signs come from it. Its own HID report has been checked against its report descriptor only, and the layouts of other models are assumptions. If a direction is wrong, it is a sign in `src/spacemouse_nav.rs` or `hid_to_frame` in `src/spacemouse.rs`.
 - Reading /dev/hidraw usually needs permission. A udev rule such as `KERNEL=="hidraw*", ATTRS{idVendor}=="256f", TAG+="uaccess"` (and the same with `046d` for older models), or a running `spacenavd`, provides it. When `spacenavd` runs, the HID path is not used.
 - Only the first matching HID device is used, and its buttons beyond the first two do nothing. The device's LEDs and its own settings are not touched.
 - The first frame after a long rest moves by up to 0.1 s of motion at once.
@@ -961,4 +962,4 @@ The logic is covered by unit tests, which use neither the network nor a GPU, and
 - Mouse and keyboard input in a real window, including dragging sliders, file drops, the "open article" button and clicks on high-resolution screens (the routing behind them is tested, also at scale 2).
 - The feel of a flight: its speed, duration and tilt easing.
 - The way shadows look while the clock or the camera moves.
-- A real SpaceMouse (see [SpaceMouse](#spacemouse)).
+- A real SpaceMouse (see [SpaceMouse](#spacemouse)): its recorded directions are tested, its feel is not, nor is that the window stops following it in the background (the rule behind it is tested).

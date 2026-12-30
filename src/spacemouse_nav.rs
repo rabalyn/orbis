@@ -1,18 +1,19 @@
 //! Maps SpaceMouse axes to camera motion. Pure, and independent of the frame rate: every
 //! result is a rate times `dt`.
 //!
-//! Axes are in the frame of `spacemouse`: x right, y up, z towards the user; then rotations
-//! about those. Signs of the rotations are an assumption that no device has confirmed.
+//! Axes are in the frame of `spacemouse`: x right, y up, z away from the user; then rotations
+//! about those. The view goes where the cap goes: twisting clockwise turns the heading clockwise,
+//! and tilting the cap away lowers the view towards the ground.
 
 use crate::spacemouse::Axes;
 
 /// Per second at full deflection and sensitivity 1.
-const PAN: f64 = 1.5; // fractions of the camera distance
-const CLIMB: f64 = 1.2; // e-folds of height
-const TURN: f64 = 1.2; // radians
-const TILT: f64 = 0.9; // radians
-const ATLAS_PAN: f64 = 700.0; // pixels
-const ATLAS_ZOOM: f64 = 1.0; // e-folds
+const PAN: f64 = 2.25; // fractions of the camera distance
+const CLIMB: f64 = 1.8; // e-folds of height
+const TURN: f64 = 1.8; // radians
+const TILT: f64 = 1.35; // radians
+const ATLAS_PAN: f64 = 1050.0; // pixels
+const ATLAS_ZOOM: f64 = 1.5; // e-folds
 
 /// Motion of the globe's camera for one step.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -20,7 +21,7 @@ pub struct Step {
     /// Across the ground, in fractions of the camera distance.
     pub right: f64,
     pub forward: f64,
-    /// Natural log of the factor for the distance, and so for the height above ground.
+    /// Natural log of the factor for the height above ground, straight up.
     pub climb: f64,
     /// Added to the heading, clockwise.
     pub turn: f64,
@@ -32,10 +33,10 @@ pub fn globe_step(a: &Axes, sensitivity: f64, dt: f64) -> Step {
     let k = sensitivity * dt;
     Step {
         right: a[0] * PAN * k,
-        forward: -a[2] * PAN * k,
+        forward: a[2] * PAN * k,
         climb: a[1] * CLIMB * k,
-        turn: a[4] * TURN * k,
-        tilt: -a[3] * TILT * k,
+        turn: -a[4] * TURN * k,
+        tilt: a[3] * TILT * k,
     }
 }
 
@@ -51,7 +52,7 @@ pub fn atlas_step(a: &Axes, sensitivity: f64, dt: f64) -> AtlasStep {
     let k = sensitivity * dt;
     AtlasStep {
         dx: -a[0] * ATLAS_PAN * k,
-        dy: a[2] * -ATLAS_PAN * k,
+        dy: a[2] * ATLAS_PAN * k,
         zoom: (-a[1] * ATLAS_ZOOM * k).exp(),
     }
 }
@@ -75,7 +76,7 @@ mod tests {
     fn directions() {
         let up = globe_step(&[0.0, 1.0, 0.0, 0.0, 0.0, 0.0], 1.0, 0.1);
         assert!(up.climb > 0.0 && up.right == 0.0 && up.forward == 0.0);
-        let away = globe_step(&[0.0, 0.0, -1.0, 0.0, 0.0, 0.0], 1.0, 0.1);
+        let away = globe_step(&[0.0, 0.0, 1.0, 0.0, 0.0, 0.0], 1.0, 0.1);
         assert!(away.forward > 0.0);
         let right = globe_step(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0], 1.0, 0.1);
         assert!(right.right > 0.0);
@@ -113,7 +114,7 @@ mod tests {
             "up zooms out"
         );
         assert!(
-            atlas_step(&[0.0, 0.0, -1.0, 0.0, 0.0, 0.0], 1.0, 0.1).dy > 0.0,
+            atlas_step(&[0.0, 0.0, 1.0, 0.0, 0.0, 0.0], 1.0, 0.1).dy > 0.0,
             "pushing away moves the view north"
         );
     }

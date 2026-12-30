@@ -14,6 +14,43 @@ use std::rc::Rc;
 
 pub const WINDOW: &str = "options-window";
 
+/// What the SpaceMouse sliders offer.
+const SPACEMOUSE_RANGE: std::ops::RangeInclusive<f64> = 0.25..=5.0;
+
+type Factor = (&'static str, fn(&Settings) -> f64, fn(&mut Settings, f64));
+
+/// The SpaceMouse sliders, one for each movement.
+const SPACEMOUSE_SPEEDS: &[Factor] = &[
+    (
+        "Sideways",
+        |s| s.spacemouse_sideways,
+        |s, v| s.spacemouse_sideways = v,
+    ),
+    (
+        "Forward, back",
+        |s| s.spacemouse_forward,
+        |s, v| s.spacemouse_forward = v,
+    ),
+    (
+        "Up, down",
+        |s| s.spacemouse_climb,
+        |s, v| s.spacemouse_climb = v,
+    ),
+    (
+        "Twist",
+        |s| s.spacemouse_twist,
+        |s, v| s.spacemouse_twist = v,
+    ),
+    ("Tilt", |s| s.spacemouse_tilt, |s, v| s.spacemouse_tilt = v),
+];
+
+/// Sets the slider number `index` of [`SPACEMOUSE_SPEEDS`].
+pub fn set_spacemouse_speed(s: &mut Settings, index: usize, value: f64) {
+    if let Some(f) = SPACEMOUSE_SPEEDS.get(index) {
+        (f.2)(s, value);
+    }
+}
+
 type Toggle = (&'static str, fn(&Settings) -> bool, fn(&mut Settings, bool));
 
 /// The checkboxes, in groups of (heading, rows).
@@ -169,6 +206,8 @@ pub enum Action {
     /// A library service as the base, or the usual imagery.
     Base(Option<String>),
     FrameRate(FrameLimit),
+    /// The slider with this index in [`SPACEMOUSE_SPEEDS`] to this factor.
+    SpaceMouseSpeed(usize, f64),
     EnergyMapSignal(MapSignal),
     /// Open or close the energy display window.
     EnergyStyle,
@@ -290,6 +329,24 @@ pub fn show(ctx: &egui::Context, gui: &mut Gui, model: &Model) -> Option<Action>
                         );
                     }
 
+                    gui::section(ui, "SpaceMouse speed");
+                    egui::Grid::new("spacemouse-speeds").show(ui, |ui| {
+                        for (i, (label, get, _)) in SPACEMOUSE_SPEEDS.iter().enumerate() {
+                            ui.label(*label);
+                            let mut speed = get(st);
+                            let slider = egui::Slider::new(&mut speed, SPACEMOUSE_RANGE)
+                                .logarithmic(true)
+                                .max_decimals(2)
+                                // A value outside, from the file, is left alone.
+                                .clamping(egui::SliderClamping::Edits)
+                                .suffix("\u{d7}");
+                            if ui.add(slider).changed() {
+                                action = Some(Action::SpaceMouseSpeed(i, speed));
+                            }
+                            ui.end_row();
+                        }
+                    });
+
                     gui::section(ui, "Frame rate limit");
                     ui.horizontal(|ui| {
                         for (label, limit) in [
@@ -315,6 +372,49 @@ pub fn show(ctx: &egui::Context, gui: &mut Gui, model: &Model) -> Option<Action>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_spacemouse_slider_scales_its_own_movement() {
+        use crate::spacemouse_nav::globe_step;
+        // One axis at a time, in the order of the sliders: x, z, y, twist, tilt.
+        for (index, axis) in [0, 2, 1, 4, 3].into_iter().enumerate() {
+            let mut s = Settings::default();
+            set_spacemouse_speed(&mut s, index, 3.0);
+            assert_eq!((SPACEMOUSE_SPEEDS[index].1)(&s), 3.0);
+            for moved in 0..5 {
+                let mut axes = [0.0; 6];
+                axes[moved] = 0.5;
+                let step = |s: &Settings| {
+                    let mut nav = crate::nav::Nav::new(
+                        crate::camera::Camera {
+                            lat: 0.8,
+                            lon: 0.2,
+                            target_h: 0.0,
+                            distance: 1000.0,
+                            heading: 0.0,
+                            tilt: 0.5,
+                            sky: 0.0,
+                        },
+                        glam::DVec2::ONE,
+                    );
+                    nav.set_device(axes, 1.0);
+                    nav.set_device_speeds(s.spacemouse_speeds());
+                    let (a, k) = nav.device();
+                    let g = globe_step(&a, k, 0.1);
+                    g.right + g.forward + g.climb + g.turn + g.tilt
+                };
+                let ratio = step(&s) / step(&Settings::default());
+                let expected = if moved == axis { 3.0 } else { 1.0 };
+                assert!(
+                    (ratio - expected).abs() < 1e-9,
+                    "slider {index}, axis {moved}: {ratio}"
+                );
+            }
+        }
+        let mut s = Settings::default();
+        set_spacemouse_speed(&mut s, SPACEMOUSE_SPEEDS.len(), 3.0);
+        assert_eq!(s, Settings::default(), "no such slider");
+    }
 
     #[test]
     fn each_toggle_sets_its_own_setting() {

@@ -1,6 +1,6 @@
 //! Turns input into camera movement. Independent of the window system.
 
-use crate::camera::{max_distance, wrap, Camera, MAX_TILT};
+use crate::camera::{max_distance, wrap, Camera, MAX_TILT, MIN_DISTANCE};
 use crate::geo::{ecef_to_geodetic, enu, radius};
 use glam::{DQuat, DVec2, DVec3};
 use std::f64::consts::PI;
@@ -91,6 +91,10 @@ pub struct Nav {
     /// Shaped SpaceMouse axes, held until the device reports new ones, and their scale.
     device: crate::spacemouse::Axes,
     device_sensitivity: f64,
+    /// The user's factor for each axis.
+    device_speeds: crate::spacemouse::Axes,
+    /// The SpaceMouse moved the view last, so the ground must not shift the camera.
+    device_led: bool,
     pub altitude: f64,
     /// How far the ground lifted the camera in the last tick, in metres (a diagnostic).
     pub lifted: f64,
@@ -114,6 +118,8 @@ impl Nav {
             since_move: 0.0,
             device: [0.0; 6],
             device_sensitivity: 1.0,
+            device_speeds: [1.0; 6],
+            device_led: false,
             altitude: cam.distance,
             lifted: 0.0,
             starting: false,
@@ -299,15 +305,23 @@ impl Nav {
         }
     }
 
+    pub fn set_device_speeds(&mut self, speeds: crate::spacemouse::Axes) {
+        self.device_speeds = speeds;
+    }
+
+    /// The axes, each scaled by its own factor, and the scale of all of them.
     pub fn device(&self) -> (crate::spacemouse::Axes, f64) {
-        (self.device, self.device_sensitivity)
+        let axes = std::array::from_fn(|i| self.device[i] * self.device_speeds[i]);
+        (axes, self.device_sensitivity)
     }
 
     fn step_device(&mut self, dt: f64) {
         if crate::spacemouse_nav::is_at_rest(&self.device) {
             return;
         }
-        let s = crate::spacemouse_nav::globe_step(&self.device, self.device_sensitivity, dt);
+        self.device_led = true;
+        let (axes, sensitivity) = self.device();
+        let s = crate::spacemouse_nav::globe_step(&axes, sensitivity, dt);
         let f = self.cam.ground_forward();
         let (_, _, up) = enu(self.cam.lat, self.cam.lon);
         let dir = f * s.forward + f.cross(up) * s.right;
@@ -319,9 +333,65 @@ impl Nav {
                 angle,
             ));
         }
-        self.cam.distance *= s.climb.exp();
-        self.cam.heading += s.turn;
+        self.climb(s.climb);
+        self.turn_on_the_spot(s.turn);
         self.cam.add_tilt(s.tilt);
+    }
+
+    /// Turns to the right about the camera's own position: the view point swings around it.
+    fn turn_on_the_spot(&mut self, angle: f64) {
+        if angle == 0.0 {
+            return;
+        }
+        let pos = self.cam.basis().pos;
+        self.cam
+            .apply_rotation(DQuat::from_axis_angle(pos.normalize(), -angle));
+        self.hold_at(pos);
+    }
+
+    /// Puts the camera back to `pos` with its heading and tilt, by moving the view point.
+    fn hold_at(&mut self, pos: DVec3) {
+        for _ in 0..4 {
+            let p = self.cam.basis().pos;
+            if (p - pos).length() < 1e-4 {
+                break;
+            }
+            self.cam.distance += (pos.length() - p.length()) / self.cam.tilt.cos();
+            self.cam.clamp();
+            // Not `from_rotation_arc`: it takes anything under 0.2 m on the Earth for no turn.
+            let axis = self.cam.basis().pos.normalize().cross(pos.normalize());
+            let sin = axis.length();
+            if sin > 0.0 {
+                self.cam
+                    .apply_rotation(DQuat::from_axis_angle(axis / sin, sin.asin()));
+            }
+        }
+    }
+
+    /// Changes the height by the factor `exp(log_factor)` straight up or down: the camera stays
+    /// over the same place and keeps its direction, so in a tilted view the view point moves.
+    fn climb(&mut self, log_factor: f64) {
+        if log_factor == 0.0 {
+            return;
+        }
+        let (st, ct) = self.cam.tilt.sin_cos();
+        let from = self.cam.distance;
+        // At the ground there is no room left to sink. Without this the view point would creep
+        // back while the ground keeps lifting the camera.
+        let room = (self.altitude - GROUND_CLEARANCE).max(0.0);
+        let to = (from * log_factor.exp())
+            .max((from - room / ct).min(from))
+            .clamp(MIN_DISTANCE, max_distance());
+        // How far, as an angle at the body's centre, the camera stands behind its view point.
+        let r = radius() + self.cam.target_h;
+        let behind = |d: f64| (d * st).atan2(r + d * ct);
+        let angle = behind(to) - behind(from);
+        if angle != 0.0 {
+            let (_, _, up) = enu(self.cam.lat, self.cam.lon);
+            let axis = up.cross(self.cam.ground_forward()).normalize();
+            self.cam.apply_rotation(DQuat::from_axis_angle(axis, angle));
+        }
+        self.cam.distance = to;
     }
 
     pub fn arrow_up(&mut self, arrow: Arrow) {
@@ -605,13 +675,30 @@ impl Nav {
         ground: &dyn Fn(f64, f64) -> Option<f64>,
         floor: &dyn Fn(f64, f64) -> Option<f64>,
     ) {
+        if self.flight.is_some()
+            || self.drag.is_some()
+            || !self.arrows.is_empty()
+            || self.zoom_pending != 0.0
+        {
+            self.device_led = false;
+        }
         // The view point sits on the terrain, while the camera keeps its height.
         if let Some(h) = ground(self.cam.lat, self.cam.lon).filter(|_| self.starting) {
             self.cam.target_h = h;
         } else if let Some(h) = ground(self.cam.lat, self.cam.lon) {
-            let change = (h - self.cam.target_h) * (1.0 - (-dt * 6.0).exp());
-            self.cam.target_h += change;
-            self.cam.distance -= change * self.cam.tilt.cos();
+            let ease = 1.0 - (-dt * 6.0).exp();
+            if self.device_led {
+                // The camera stays exactly where it was flown to. Ground as high as the camera
+                // cannot carry the view point then, which stays some way below it.
+                let pos = self.cam.basis().pos;
+                let top = ecef_to_geodetic(pos).2 - (self.altitude * 0.5).max(MIN_DISTANCE);
+                self.cam.target_h += (h.min(top) - self.cam.target_h) * ease;
+                self.hold_at(pos);
+            } else {
+                let change = (h - self.cam.target_h) * ease;
+                self.cam.target_h += change;
+                self.cam.distance -= change * self.cam.tilt.cos();
+            }
         }
         self.keep_above(floor);
     }
@@ -1233,16 +1320,162 @@ mod tests {
     #[test]
     fn device_tilts_past_the_horizon_and_respects_limits() {
         let mut n = nav();
-        n.set_device([0.0, 0.0, 0.0, -1.0, 0.0, 0.0], 1.0);
+        n.set_device([0.0, 0.0, 0.0, 1.0, 0.0, 0.0], 1.0);
         run(&mut n, 6.0);
         assert!(n.cam.sky > 0.0, "tilting on looks up into the sky");
         assert!(n.cam.total_tilt() <= MAX_TILT + crate::camera::MAX_SKY + 1e-9);
-        n.set_device([0.0, 0.0, 0.0, 1.0, 0.0, 0.0], 1.0);
+        n.set_device([0.0, 0.0, 0.0, -1.0, 0.0, 0.0], 1.0);
         run(&mut n, 10.0);
         assert_eq!(n.cam.total_tilt(), 0.0);
         n.set_device([0.0, -1.0, 0.0, 0.0, 0.0, 0.0], 1.0);
         run(&mut n, 30.0);
         assert!(n.cam.distance >= crate::camera::MIN_DISTANCE);
+    }
+
+    #[test]
+    fn device_climbs_and_sinks_straight_up_and_down() {
+        for (distance, tilt, heading) in [
+            (800.0, 0.0, 0.0),
+            (800.0, 0.8, 1.1),
+            (20_000.0, 1.3, -2.0),
+            (2_000_000.0, 0.9, 0.4),
+        ] {
+            let mut n = Nav::new(
+                Camera {
+                    distance,
+                    tilt,
+                    heading,
+                    ..nav().cam
+                },
+                SIZE,
+            );
+            n.tick(1.0 / 60.0, NO_GROUND);
+            for push in [1.0, -1.0] {
+                let (before, cam) = (ecef_to_geodetic(n.cam.basis().pos), n.cam);
+                n.set_device([0.0, push, 0.0, 0.0, 0.0, 0.0], 1.0);
+                run(&mut n, 0.5);
+                let after = ecef_to_geodetic(n.cam.basis().pos);
+                let rise = after.2 - before.2;
+                assert!(
+                    rise * push > 0.2 * before.2,
+                    "rose {rise} from {}",
+                    before.2
+                );
+                let drift = ((after.0 - before.0).powi(2)
+                    + ((after.1 - before.1) * before.0.cos()).powi(2))
+                .sqrt()
+                    * radius();
+                // The body is not quite a sphere, which leaves a little.
+                assert!(
+                    drift < 0.01 * rise.abs(),
+                    "drifted {drift} m over {rise} m at {distance} m, tilt {tilt}"
+                );
+                assert_eq!(n.cam.tilt, cam.tilt);
+            }
+        }
+    }
+
+    /// Twists for `seconds` over `ground` and returns the farthest the camera got from its place.
+    fn twist(n: &mut Nav, ground: &dyn Fn(f64, f64) -> Option<f64>, seconds: f64) -> f64 {
+        let start = n.cam.basis().pos;
+        n.set_device([0.0, 0.0, 0.0, 0.0, -1.0, 0.0], 1.0);
+        let mut far = 0.0f64;
+        for _ in 0..(seconds * 60.0) as usize {
+            n.tick(1.0 / 60.0, ground);
+            far = far.max((n.cam.basis().pos - start).length());
+        }
+        // Letting go must not move it either.
+        n.set_device([0.0; 6], 1.0);
+        for _ in 0..60 {
+            n.tick(1.0 / 60.0, ground);
+            far = far.max((n.cam.basis().pos - start).length());
+        }
+        far
+    }
+
+    #[test]
+    fn device_twist_turns_on_the_spot() {
+        for (distance, total_tilt) in [
+            (800.0, 0.0),
+            (800.0, 1.0),
+            (25_000.0, 1.05),
+            (25_000.0, MAX_TILT + 0.2),
+            (2_000_000.0, 0.7),
+        ] {
+            let mut n = nav();
+            n.cam.distance = distance;
+            n.cam.set_total_tilt(total_tilt);
+            let (view_point, look) = (n.cam.target(), n.cam.basis());
+            let far = twist(&mut n, NO_GROUND, 0.5);
+            assert!(
+                far < 0.01 + 1e-7 * distance,
+                "moved {far} m at {distance} m, tilt {total_tilt}"
+            );
+            assert!((n.cam.total_tilt() - total_tilt).abs() < 1e-9);
+            // Clockwise: what was ahead is now to the left, so the view faces what was right.
+            let turned = if total_tilt == 0.0 {
+                n.cam.basis().up.dot(look.right)
+            } else {
+                assert!((n.cam.target() - view_point).length() > 0.1 * distance);
+                n.cam.basis().look.dot(look.right)
+            };
+            assert!(turned > 0.3, "turned {turned} at tilt {total_tilt}");
+        }
+    }
+
+    #[test]
+    fn device_twist_in_mountains_does_not_move_the_camera() {
+        // Ridges up to 3000 m, some of them higher than the camera.
+        let ground =
+            |lat: f64, lon: f64| Some(1500.0 + 1500.0 * (lat * 900.0).sin() * (lon * 700.0).cos());
+        for (distance, tilt) in [(25_000.0, 1.05), (12_000.0, 1.4)] {
+            let mut n = nav();
+            n.cam.distance = distance;
+            n.cam.tilt = tilt;
+            n.cam.target_h = ground(n.cam.lat, n.cam.lon).unwrap();
+            run_with(&mut n, &ground, 3.0);
+            let far = twist(&mut n, &ground, 6.0);
+            assert!(far < 1.0, "moved {far} m at {distance} m, tilt {tilt}");
+            assert!(n.cam.distance.is_finite() && n.cam.distance >= MIN_DISTANCE);
+        }
+    }
+
+    #[test]
+    fn a_hand_on_the_mouse_ends_the_devices_hold_on_the_camera() {
+        let mut n = nav();
+        n.set_device([0.0, 0.0, 0.0, 0.0, -1.0, 0.0], 1.0);
+        n.tick(0.1, NO_GROUND);
+        assert!(n.device_led);
+        n.set_device([0.0; 6], 1.0);
+        n.tick(0.1, NO_GROUND);
+        assert!(n.device_led, "resting keeps the camera in place");
+        n.press(Button::Left, DVec2::new(100.0, 100.0), Mods::default());
+        n.tick(0.1, NO_GROUND);
+        assert!(!n.device_led);
+    }
+
+    #[test]
+    fn device_pushed_into_the_ground_stays_where_it_is() {
+        let mut n = Nav::new(
+            Camera {
+                distance: 300.0,
+                tilt: 1.1,
+                ..nav().cam
+            },
+            SIZE,
+        );
+        let ground = |_: f64, _: f64| Some(0.0);
+        n.set_device([0.0, -1.0, 0.0, 0.0, 0.0, 0.0], 1.0);
+        for _ in 0..600 {
+            n.tick(1.0 / 60.0, &ground);
+        }
+        let low = n.cam.basis().pos;
+        for _ in 0..600 {
+            n.tick(1.0 / 60.0, &ground);
+        }
+        let crept = (n.cam.basis().pos - low).length();
+        assert!(crept < 0.5, "crept {crept} m");
+        assert!(n.altitude >= GROUND_CLEARANCE - 1e-6);
     }
 
     #[test]

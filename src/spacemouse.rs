@@ -2,7 +2,8 @@
 //!
 //! A background thread reads the device and keeps only the latest shaped axes and the button
 //! presses. The window is woken only when those change, so an idle device costs nothing.
-//! Nothing here touches the window system, and nothing here has been tried on real hardware.
+//! Nothing here touches the window system. The axes and their signs were checked with a
+//! SpaceMouse Wireless Bluetooth Edition (256f:c63a) through spacenavd 1.4.
 //!
 //! Sources of the formats: the libspnav / spacenavd protocol (`spnav.h`, `libspnav.c`: the
 //! AF_UNIX socket at /var/run/spnav.sock delivers records of 8 native-endian `int`s), and the
@@ -29,7 +30,9 @@ const FULL_SCALE: f64 = 350.0;
 const DEAD_ZONE: f64 = 0.06;
 const CURVE_POWER: f64 = 1.7;
 
-/// Translation x (right), y (up), z (towards the user), then rotation about the same axes.
+/// Translation x (right), y (up), z (away from the user), then rotation about the same axes, as
+/// spacenavd reports them. Seen on a device: twisting clockwise gives a negative y rotation,
+/// tilting away a negative x rotation, and tilting right a positive z rotation.
 pub type Axes = [f64; 6];
 
 /// What a button does.
@@ -123,13 +126,14 @@ pub fn shape_axes(raw: [f64; 6]) -> Axes {
     raw.map(|r| shape(r / FULL_SCALE))
 }
 
-/// Brings HID axes into the frame of spacenavd (y up, z towards the user): the device reports
-/// y towards the user and z downwards. Assumed from the open drivers; not tried on a device.
+/// Brings HID axes into the frame of spacenavd (y up, z away from the user): the device reports
+/// y towards the user and z downwards. The same swap and signs as spacenavd applies itself.
 pub fn hid_to_frame(t: [f64; 3], r: [f64; 3]) -> [f64; 6] {
-    [t[0], -t[2], t[1], r[0], -r[2], r[1]]
+    [t[0], -t[2], -t[1], r[0], -r[2], -r[1]]
 }
 
-/// Whether a `HID_ID` line from sysfs names a 3Dconnexion device (0003:VVVVVVVV:PPPPPPPP).
+/// Whether a `HID_ID` line from sysfs (BUS:VVVVVVVV:PPPPPPPP) names a 3Dconnexion device, on USB
+/// (bus 3) or Bluetooth (bus 5). The older models under Logitech's number exist for USB only.
 pub fn is_3dconnexion(hid_id: &str) -> bool {
     let mut it = hid_id.trim().split(':');
     let (Some(bus), Some(v), Some(p)) = (it.next(), it.next(), it.next()) else {
@@ -142,7 +146,8 @@ pub fn is_3dconnexion(hid_id: &str) -> bool {
     ) else {
         return false;
     };
-    bus == 3 && (v == 0x256f || (v == 0x046d && (0xc603..=0xc63f).contains(&p)))
+    (matches!(bus, 3 | 5) && v == 0x256f)
+        || (bus == 3 && v == 0x046d && (0xc603..=0xc63f).contains(&p))
 }
 
 /// The /dev/hidrawN files of 3Dconnexion devices, found through sysfs.
@@ -191,6 +196,27 @@ impl Shared {
             axes: i.axes,
             actions: std::mem::take(&mut i.actions),
             notice: i.notice.take(),
+        }
+    }
+}
+
+impl Shared {
+    /// The cap's present position, for a window that has just come to the front.
+    pub fn axes(&self) -> Axes {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).axes
+    }
+}
+
+impl Update {
+    /// spacenavd sends every movement to all programs, so a window in the background must not
+    /// follow it. Notices are kept.
+    pub fn for_window(self, focused: bool) -> Self {
+        if focused {
+            return self;
+        }
+        Self {
+            notice: self.notice,
+            ..Self::default()
         }
     }
 }
@@ -389,7 +415,7 @@ fn connect_once(cfg: &Config, sink: &mut Sink) {
     for path in find_hidraw(&cfg.sys_hidraw, &cfg.dev) {
         // Permission to read the device is often missing; the next one is tried quietly.
         if let Ok(mut f) = File::open(&path) {
-            sink.connected("USB");
+            sink.connected("directly");
             let _ = read_hid(&mut f, sink);
             sink.disconnected();
             return;
@@ -499,6 +525,8 @@ mod tests {
             "a Logitech mouse receiver"
         );
         assert!(!is_3dconnexion("0005:0000046D:0000C626"), "not USB");
+        assert!(is_3dconnexion("0005:0000256F:0000C63A"), "Bluetooth");
+        assert!(!is_3dconnexion("0018:0000256F:0000C63A"), "another bus");
         assert!(!is_3dconnexion("nonsense"));
         assert!(!is_3dconnexion(""));
     }
@@ -586,6 +614,90 @@ mod tests {
             (a[4] + 1.0).abs() < 1e-9,
             "twist taken from the rotation report"
         );
+    }
+
+    /// The six movements as a SpaceMouse Wireless Bluetooth Edition gives them: through spacenavd
+    /// (recorded), and as its own report 1 (six 16-bit axes, from its report descriptor).
+    #[test]
+    fn a_real_device_moves_the_view_the_way_the_cap_moves() {
+        use crate::spacemouse_nav::globe_step;
+        type Get = fn(&crate::spacemouse_nav::Step) -> f64;
+        let moves: [(&str, [i32; 6], [i16; 6], Get, f64); 5] = [
+            (
+                "slide right",
+                [350, 0, 0, 0, 0, 0],
+                [350, 0, 0, 0, 0, 0],
+                |s| s.right,
+                1.0,
+            ),
+            (
+                "slide away",
+                [0, 0, 350, 0, 0, 0],
+                [0, -350, 0, 0, 0, 0],
+                |s| s.forward,
+                1.0,
+            ),
+            (
+                "pull up",
+                [0, 350, 0, 0, 0, 0],
+                [0, 0, -350, 0, 0, 0],
+                |s| s.climb,
+                1.0,
+            ),
+            (
+                "twist clockwise",
+                [0, 0, 0, 0, -350, 0],
+                [0, 0, 0, 0, 0, 350],
+                |s| s.turn,
+                1.0,
+            ),
+            (
+                "tilt away",
+                [0, 0, 0, -350, 0, 0],
+                [0, 0, 0, -350, 0, 0],
+                |s| s.tilt,
+                -1.0,
+            ),
+        ];
+        for (name, spnav, hid, get, sign) in moves {
+            let (mut a, a_shared, _) = sink();
+            a.spnav(SpnavEvent::Motion {
+                axes: spnav,
+                period: 8,
+            });
+            let through_driver = a_shared.drain().axes;
+            let (mut b, b_shared, _) = sink();
+            let mut report = vec![1u8];
+            report.extend(hid.iter().flat_map(|x| x.to_le_bytes()));
+            b.hid(parse_hid(&report).unwrap());
+            for axes in [through_driver, b_shared.drain().axes] {
+                let s = globe_step(&axes, 1.0, 0.1);
+                assert!(get(&s) * sign > 0.0, "{name}: {s:?}");
+                let all = [s.right, s.forward, s.climb, s.turn, s.tilt];
+                let moving = all.iter().filter(|v| **v != 0.0).count();
+                assert_eq!(moving, 1, "{name} does one thing: {s:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_in_the_background_ignores_the_device() {
+        let (mut s, shared, _) = sink();
+        s.connected("spacenavd");
+        s.spnav(SpnavEvent::Motion {
+            axes: [350, 0, 0, 0, 0, 0],
+            period: 1,
+        });
+        s.spnav(SpnavEvent::Button { n: 0, press: true });
+        let u = shared.drain().for_window(false);
+        assert_eq!((u.axes, u.actions.len()), ([0.0; 6], 0));
+        assert!(u.notice.is_some());
+        // Back in front with the cap still held: the present position counts, old presses do not.
+        assert!(shared.axes()[0] > 0.9);
+        assert_eq!(shared.drain().actions, vec![]);
+        s.spnav(SpnavEvent::Button { n: 0, press: true });
+        let u = shared.drain().for_window(true);
+        assert!(u.axes[0] > 0.9 && u.actions == vec![Action::WholeBody]);
     }
 
     #[test]
